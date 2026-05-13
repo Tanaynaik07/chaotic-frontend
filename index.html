@@ -19,7 +19,7 @@ canvas{display:block;position:absolute;top:0;left:0;}
 
 /* ── HUD ── */
 #hud{position:absolute;top:0;left:0;width:100%;display:flex;align-items:center;justify-content:center;gap:10px;padding:14px 20px;z-index:10;pointer-events:none;}
-.chip{background:rgba(13,13,24,0.82);border:1px solid rgba(255,255,255,0.09);border-radius:7px;padding:5px 14px;font-family:'Orbitron',monospace;font-size:10px;color:var(--dim);letter-spacing:1.5px;backdrop-filter:blur(8px);}
+.chip{background:rgba(13,13,24,0.92);border:1px solid rgba(255,255,255,0.09);border-radius:7px;padding:5px 14px;font-family:'Orbitron',monospace;font-size:10px;color:var(--dim);letter-spacing:1.5px;}
 .chip b{color:var(--text);font-weight:700;font-size:13px;}
 #roomChip{position:absolute;top:14px;right:16px;font-family:'Orbitron',monospace;font-size:9px;letter-spacing:2px;color:var(--dim);background:rgba(13,13,24,0.8);border:1px solid rgba(255,255,255,0.07);border-radius:6px;padding:5px 11px;cursor:pointer;}
 #roomChip span{color:var(--accent);}
@@ -36,11 +36,10 @@ canvas{display:block;position:absolute;top:0;left:0;}
 /* ── Event warning ── */
 #warning{
   position:absolute;top:62px;left:50%;transform:translateX(-50%);
-  background:rgba(10,10,20,0.88);border:1px solid rgba(245,166,35,0.22);
+  background:rgba(10,10,20,0.94);border:1px solid rgba(245,166,35,0.22);
   border-radius:10px;padding:10px 22px 12px;
   display:flex;flex-direction:column;align-items:center;gap:4px;
   z-index:20;pointer-events:none;opacity:0;transition:opacity 0.2s;min-width:220px;
-  backdrop-filter:blur(10px);
 }
 #warning.show{opacity:1;}
 #warnTag{font-family:'Orbitron',monospace;font-size:9px;letter-spacing:3px;color:var(--warn);}
@@ -51,7 +50,7 @@ canvas{display:block;position:absolute;top:0;left:0;}
 
 /* ── Active mod pills ── */
 #pills{position:absolute;top:62px;right:14px;display:flex;flex-direction:column;gap:4px;z-index:10;pointer-events:none;}
-.pill{display:flex;align-items:center;gap:6px;background:rgba(10,10,20,0.8);border:1px solid rgba(255,255,255,0.08);border-radius:6px;padding:4px 9px 4px 7px;font-size:9px;letter-spacing:1px;color:var(--dim);font-family:'Orbitron',monospace;backdrop-filter:blur(6px);}
+.pill{display:flex;align-items:center;gap:6px;background:rgba(10,10,20,0.92);border:1px solid rgba(255,255,255,0.08);border-radius:6px;padding:4px 9px 4px 7px;font-size:9px;letter-spacing:1px;color:var(--dim);font-family:'Orbitron',monospace;}
 .pdot{width:5px;height:5px;border-radius:50%;flex-shrink:0;}
 .pbar{width:40px;height:2px;background:rgba(255,255,255,0.07);border-radius:1px;overflow:hidden;margin-left:3px;}
 .pprog{height:100%;border-radius:1px;}
@@ -67,7 +66,7 @@ canvas{display:block;position:absolute;top:0;left:0;}
 /* ── Screens ── */
 .screen{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:30;pointer-events:all;}
 #startScreen{background:var(--c0);}
-#lobbyScreen,#deathScreen,#winScreen{background:rgba(9,9,15,0.95);backdrop-filter:blur(12px);}
+#lobbyScreen,#deathScreen,#winScreen{background:rgba(9,9,15,0.97);}
 
 .logo{font-family:'Orbitron',monospace;font-weight:900;text-align:center;line-height:1.05;margin-bottom:4px;}
 .logo-a{font-size:clamp(34px,7vw,70px);color:#e8eaf0;letter-spacing:5px;}
@@ -213,8 +212,7 @@ let gameState='start'; // start | lobby | playing | dead | win
 let snapshot=null;     // latest server snapshot
 let activeMods=[];
 let warnMod=null, warnFramesLeft=0, warnTotal=180;
-let tiles=null;        // 48-element array (1=active,0=gone)
-let localDashCD=0;     // client-side prediction for dash bar only
+let tiles=null;
 let pingMs=0;
 let pingInterval=null;
 
@@ -224,10 +222,60 @@ const joy={dx:0,dy:0};
 const inp={left:false,right:false,up:false,down:false,dash:false};
 let inputInterval=null;
 
-// Particles (local eye-candy only)
+// ─── Physics constants (mirror server) ───────────────────────────────────────
+const C_FRICTION=0.878, C_ACCEL=0.43, C_DASH_SPEED=13, C_DASH_FRAMES=12, C_DASH_CD=50;
+
+// ─── Client-side prediction ───────────────────────────────────────────────────
+let pred=null;              // locally simulated copy of our own player
+const inputHistory=[];      // {seq,input} unacked by server
+let inputSeq=0;             // monotonic counter
+let lastAckedSeq=-1;
+
+// ─── Remote interpolation ─────────────────────────────────────────────────────
+const remoteStates={};      // id → {prev,curr,t} for smooth remote movement
+
+function makeInput(){ return {left:inp.left,right:inp.right,up:inp.up,down:inp.down,dash:inp.dash}; }
+
+function stepPred(p,input,modIds){
+  const spB=modIds.includes('speed')?1.5:1;
+  const lG=modIds.includes('lowgrav'), rev=modIds.includes('reverse');
+  const sp=C_ACCEL*spB, fr=C_FRICTION, grav=lG?0.032:0, rv=rev?-1:1;
+  if(p.dashCD>0)p.dashCD--;
+  if(p.bigT>0)p.bigT--;
+  if(p.inv>0)p.inv--;
+  let ax=0,ay=0;
+  if(input.left)ax=-sp*rv; if(input.right)ax=sp*rv;
+  if(input.up)ay=-sp*rv;   if(input.down)ay=sp*rv;
+  if(ax&&ay){const s=1/Math.SQRT2;ax*=s;ay*=s;}
+  if(input.dash&&p.dashCD<=0){
+    const ln=Math.hypot(ax,ay)||1;
+    p.dvx=(ax/ln||1)*C_DASH_SPEED; p.dvy=(ay/ln||0)*C_DASH_SPEED;
+    p.dashCD=C_DASH_CD; p.dashing=true; p.dashT=C_DASH_FRAMES;
+  }
+  if(p.dashing){p.dashT--;p.vx=p.dvx;p.vy=p.dvy;if(p.dashT<=0)p.dashing=false;}
+  else{p.vx=(p.vx+ax)*fr;p.vy=(p.vy+ay)*fr;}
+  p.vy+=grav; p.x+=p.vx; p.y+=p.vy;
+}
+
+function clonePred(sp){
+  return{x:sp.x,y:sp.y,vx:sp.vx||0,vy:sp.vy||0,
+    dashCD:sp.dashCD||0,dashing:sp.dashing||false,dvx:0,dvy:0,dashT:0,
+    bigT:sp.bigT?60:0,inv:sp.inv||0};
+}
+
+function reconcile(serverP,ackedSeq){
+  pred=clonePred(serverP);
+  while(inputHistory.length&&inputHistory[0].seq<=ackedSeq)inputHistory.shift();
+  const modIds=activeMods.map(m=>m.id);
+  for(const e of inputHistory)stepPred(pred,e.input,modIds);
+}
+
+
+const MAX_PARTICLES=120;
 const particles=[];
 function emitP(x,y,o={}){
-  for(let i=0;i<(o.n||6);i++){
+  const n=Math.min(o.n||6, MAX_PARTICLES-particles.length);
+  for(let i=0;i<n;i++){
     const a=rnd(0,PI2),s=rnd(o.s0||1,o.s1||4);
     particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,
       decay:rnd(0.018,0.036),sz:rnd(o.z0||2,o.z1||5),col:o.col||'#fff',gr:o.gr||0});
@@ -240,21 +288,59 @@ function updateP(){
   }
 }
 function drawP(){
+  // Batch by color to minimize fillStyle changes and ctx.fill() calls
+  const byCol={};
   for(const p of particles){
-    ctx.globalAlpha=p.life*0.8; ctx.fillStyle=p.col;
-    ctx.beginPath();ctx.arc(p.x,p.y,p.sz*p.life,0,PI2);ctx.fill();
+    if(!byCol[p.col]) byCol[p.col]=[];
+    byCol[p.col].push(p);
+  }
+  for(const col in byCol){
+    ctx.fillStyle=col;
+    ctx.beginPath();
+    for(const p of byCol[col]){
+      ctx.globalAlpha=p.life*0.8;
+      ctx.moveTo(p.x+p.sz*p.life,p.y);
+      ctx.arc(p.x,p.y,p.sz*p.life,0,PI2);
+    }
+    ctx.fill();
   }
   ctx.globalAlpha=1;
 }
 
-// Background stars
+// Background stars — pre-rendered to offscreen canvas, stamped each frame
 const STARS=Array.from({length:55},()=>({x:rnd(0,1),y:rnd(0,1),r:rnd(0.6,1.8),a:rnd(0.04,0.13),vx:rnd(-0.00008,0.00008),vy:rnd(-0.00005,0.00005)}));
+let starCanvas=null, starCtx=null;
+function buildStarCanvas(){
+  starCanvas=document.createElement('canvas');
+  starCanvas.width=W; starCanvas.height=H;
+  starCtx=starCanvas.getContext('2d');
+  starCtx.fillStyle='#09090f'; starCtx.fillRect(0,0,W,H);
+  STARS.forEach(s=>{
+    starCtx.fillStyle=`rgba(200,210,255,${s.a})`;
+    starCtx.beginPath(); starCtx.arc(s.x*W,s.y*H,s.r,0,PI2); starCtx.fill();
+  });
+}
+// Rebuild star canvas whenever window resizes
+window.addEventListener('resize',()=>{ buildStarCanvas(); });
+// Build after first resize sets W/H
+setTimeout(buildStarCanvas,0);
 
 // ─── Map arena coords → screen coords ────────────────────────────────────────
 // Arena is fixed 680×510; we centre it on screen and scale to fit with padding
+let _cachedScale=1, _cacheW=0, _cacheH=0;
+let _dzGrad=null; // danger zone gradient, rebuilt on resize only
 function arenaScale(){
-  const scaleX=(W*0.83)/AW, scaleY=(H*0.75)/AH;
-  return Math.min(scaleX,scaleY,1.6);
+  if(W!==_cacheW||H!==_cacheH){
+    _cacheW=W;_cacheH=H;
+    const scaleX=(W*0.83)/AW, scaleY=(H*0.75)/AH;
+    _cachedScale=Math.min(scaleX,scaleY,1.6);
+    // Rebuild danger zone gradient
+    _dzGrad=ctx.createRadialGradient(W/2,H/2,Math.min(AW,AH)*_cachedScale*0.35,W/2,H/2,Math.max(W,H)*0.7);
+    _dzGrad.addColorStop(0,'transparent');
+    _dzGrad.addColorStop(0.7,'transparent');
+    _dzGrad.addColorStop(1,'rgba(200,50,30,0.18)');
+  }
+  return _cachedScale;
 }
 function toScreen(ax,ay){
   const sc=arenaScale();
@@ -292,9 +378,39 @@ function connectSocket(){
     snapshot=snap;
     activeMods=snap.am||[];
     tiles=snap.tl;
-    if(gameState==='lobby'||gameState==='start') setGameState('playing');
-    updateHUD(snap);
-    updatePills(snap.am, snap.f);
+    if(gameState==='lobby'||gameState==='start'){
+      // Init prediction from first snapshot
+      const me0=snap.ps.find(p=>p.id===myId);
+      if(me0) pred=clonePred(me0);
+      setGameState('playing');
+    }
+
+    // ── Reconcile our prediction with server truth ──
+    const me=snap.ps.find(p=>p.id===myId);
+    if(me){
+      const ackedSeq=snap.yourSeq!=null?snap.yourSeq:lastAckedSeq;
+      lastAckedSeq=ackedSeq;
+      reconcile(me,ackedSeq);
+    }
+
+    // ── Update remote interpolation buffers ──
+    const now=performance.now();
+    for(const p of snap.ps){
+      if(p.id===myId)continue;
+      const rs=remoteStates[p.id];
+      remoteStates[p.id]={
+        prev:rs?rs.curr:{x:p.x,y:p.y},
+        curr:{x:p.x,y:p.y},
+        prevT:rs?rs.currT:now,
+        currT:now,
+        data:p,
+      };
+    }
+    const ids=new Set(snap.ps.map(p=>p.id));
+    for(const id in remoteStates)if(!ids.has(id))delete remoteStates[id];
+
+    updateHUD(snap,me);
+    updatePills(snap.am,snap.f);
     updatePlayerList(snap.ps);
   });
 
@@ -438,7 +554,11 @@ function renderLobbyList(){
 }
 
 // ─── Player list (in-game sidebar) ───────────────────────────────────────────
+let _lastPsHash='';
 function updatePlayerList(ps){
+  const hash=ps.map(p=>`${p.id}${p.alive?1:0}`).join(',');
+  if(hash===_lastPsHash)return; // skip DOM rebuild if nothing changed
+  _lastPsHash=hash;
   const el=document.getElementById('playerList');
   el.innerHTML='';
   [...ps].sort((a,b)=>a.alive===b.alive?0:a.alive?-1:1).forEach(p=>{
@@ -450,16 +570,14 @@ function updatePlayerList(ps){
 }
 
 // ─── HUD ──────────────────────────────────────────────────────────────────────
-function updateHUD(snap){
+function updateHUD(snap,me){
   document.getElementById('aliveNum').textContent=snap.ps.filter(p=>p.alive).length;
   document.getElementById('timerNum').textContent=snap.t;
-  const me=snap.ps.find(p=>p.id===myId);
-  if(me){
-    localDashCD=me.dashCD;
-    const pct=me.dashCD>0?Math.round((1-me.dashCD/50)*100):100;
-    document.getElementById('dashFill').style.width=pct+'%';
-    document.getElementById('dashFill').style.background=pct>=100?'#4a9eff':'#2a4060';
-  }
+  // Use pred.dashCD for instant dash bar feedback; fall back to server if no pred yet
+  const dashCD=pred?pred.dashCD:(me?me.dashCD:0);
+  const pct=dashCD>0?Math.round((1-dashCD/C_DASH_CD)*100):100;
+  document.getElementById('dashFill').style.width=pct+'%';
+  document.getElementById('dashFill').style.background=pct>=100?'#4a9eff':'#2a4060';
 }
 
 // ─── Warning UI ───────────────────────────────────────────────────────────────
@@ -485,20 +603,33 @@ function showStatus(msg){
 }
 
 // ─── Mod pills ────────────────────────────────────────────────────────────────
+let _lastPillIds='';
 function updatePills(am,frame){
-  const el=document.getElementById('pills');el.innerHTML='';
+  const ids=(am||[]).map(m=>m.id).join(',');
+  const el=document.getElementById('pills');
+  // Rebuild structure only when active mods list changes; update progress bars in-place
+  if(ids!==_lastPillIds){
+    _lastPillIds=ids;
+    el.innerHTML='';
+    (am||[]).forEach(m=>{
+      if(!m.endF)return;
+      const d=document.createElement('div');d.className='pill';d.dataset.mid=m.id;
+      d.innerHTML=`<div class="pdot" style="background:${m.col}55;border:1px solid ${m.col}88"></div>`+
+        `<span>${m.name.substring(0,14)}</span>`+
+        `<div class="pbar"><div class="pprog" data-mid="${m.id}" style="background:${m.col}88"></div></div>`;
+      el.appendChild(d);
+    });
+  }
+  // Always update progress bar widths
   (am||[]).forEach(m=>{
     if(!m.endF)return;
-    const prog=Math.max(0,(m.endF-frame)/(m.endF-m.startF));
-    const d=document.createElement('div');d.className='pill';
-    d.innerHTML=`<div class="pdot" style="background:${m.col}55;border:1px solid ${m.col}88"></div>`+
-      `<span>${m.name.substring(0,14)}</span>`+
-      `<div class="pbar"><div class="pprog" style="width:${Math.round(prog*100)}%;background:${m.col}88"></div></div>`;
-    el.appendChild(d);
+    const bar=el.querySelector(`.pprog[data-mid="${m.id}"]`);
+    if(bar) bar.style.width=Math.round(Math.max(0,(m.endF-frame)/(m.endF-m.startF))*100)+'%';
   });
 }
 
 // ─── Input loop ───────────────────────────────────────────────────────────────
+let _prevInpStr='';
 function startInputLoop(){
   clearInterval(inputInterval);
   inputInterval=setInterval(()=>{
@@ -507,14 +638,29 @@ function startInputLoop(){
     inp.right = !!(keys['KeyD']||keys['ArrowRight']||joy.dx>0.15);
     inp.up    = !!(keys['KeyW']||keys['ArrowUp']||joy.dy<-0.15);
     inp.down  = !!(keys['KeyS']||keys['ArrowDown']||joy.dy>0.15);
-    // Joystick analog (override binary)
-    socket.emit('input',{
-      left:inp.left, right:inp.right, up:inp.up, down:inp.down, dash:inp.dash
-    });
-    inp.dash=false; // reset latch after sending
-  }, 1000/60);
+
+    const curInput=makeInput();
+    const str=`${curInput.left}${curInput.right}${curInput.up}${curInput.down}${curInput.dash}`;
+    const changed=(str!==_prevInpStr||curInput.dash);
+    _prevInpStr=str;
+
+    // Always advance local prediction at input rate (instant feel)
+    if(pred){
+      const modIds=activeMods.map(m=>m.id);
+      stepPred(pred,curInput,modIds);
+    }
+
+    if(changed){
+      const seq=++inputSeq;
+      inputHistory.push({seq,input:{...curInput}});
+      if(inputHistory.length>120)inputHistory.shift(); // safety cap
+      socket.emit('input',{seq,left:curInput.left,right:curInput.right,
+        up:curInput.up,down:curInput.down,dash:curInput.dash});
+    }
+    inp.dash=false; // reset latch
+  }, 1000/20); // 20Hz to server; prediction runs in render loop
 }
-function stopInputLoop(){ clearInterval(inputInterval); }
+function stopInputLoop(){ clearInterval(inputInterval); pred=null; }
 
 // ─── Keyboard ─────────────────────────────────────────────────────────────────
 window.addEventListener('keydown',e=>{
@@ -544,18 +690,30 @@ document.getElementById('dashbtn').addEventListener('touchstart',e=>{e.preventDe
 document.getElementById('dashbtn').addEventListener('touchend',()=>{});
 
 // ─── Render loop ─────────────────────────────────────────────────────────────
-function render(){
+const TARGET_FPS=60, FRAME_MS=1000/TARGET_FPS;
+let _lastRenderT=0;
+function render(now){
   requestAnimationFrame(render);
+  if(now-_lastRenderT < FRAME_MS-1) return; // skip if too soon
+  _lastRenderT=now;
   updateP();
 
-  // Background
+  // Advance local prediction every render frame for butter-smooth self movement
+  if(pred && gameState==='playing'){
+    const modIds=activeMods.map(m=>m.id);
+    const frameInp={
+      left:  !!(keys['KeyA']||keys['ArrowLeft']||joy.dx<-0.15),
+      right: !!(keys['KeyD']||keys['ArrowRight']||joy.dx>0.15),
+      up:    !!(keys['KeyW']||keys['ArrowUp']||joy.dy<-0.15),
+      down:  !!(keys['KeyS']||keys['ArrowDown']||joy.dy>0.15),
+      dash:  false, // dash consumed in input loop only
+    };
+    stepPred(pred, frameInp, modIds);
+  }
+
+  // Background — one fillRect + one drawImage instead of 220 canvas ops
   ctx.fillStyle='#09090f';ctx.fillRect(0,0,W,H);
-  const gs=38;ctx.fillStyle='rgba(255,255,255,0.022)';
-  for(let x=gs/2;x<W;x+=gs)for(let y=gs/2;y<H;y+=gs){ctx.beginPath();ctx.arc(x,y,0.9,0,PI2);ctx.fill();}
-  STARS.forEach(s=>{
-    s.x=(s.x+s.vx+1)%1;s.y=(s.y+s.vy+1)%1;
-    ctx.fillStyle=`rgba(200,210,255,${s.a})`;ctx.beginPath();ctx.arc(s.x*W,s.y*H,s.r,0,PI2);ctx.fill();
-  });
+  if(starCanvas) ctx.drawImage(starCanvas,0,0);
 
   if(!snapshot||gameState==='start'){ drawP();return; }
 
@@ -581,6 +739,9 @@ function render(){
   // Arena floor
   ctx.fillStyle='rgba(255,255,255,0.01)';ctx.fillRect(e.l,e.t,sw,sh);
 
+  // Fall-off danger zone glow (outside the arena) — gradient cached, not recreated
+  if(_dzGrad){ctx.fillStyle=_dzGrad;ctx.fillRect(0,0,W,H);}
+
   // Shrink shade
   if(shrink<0.75){
     const ef=aEdges(1);
@@ -599,12 +760,15 @@ function render(){
     ctx.beginPath();ctx.moveTo(cx+sx*bc,cy);ctx.lineTo(cx,cy);ctx.lineTo(cx,cy+sy*bc);ctx.stroke();
   });
 
-  // Black holes
-  (snapshot.bh||[]).forEach(bh=>{
+  // Black holes — gradient cached by position, not recreated every frame
+  (snapshot.bh||[]).forEach((bh,i)=>{
     const sp=toScreen(bh.x,bh.y), sr=scr(bh.r);
-    const g=ctx.createRadialGradient(sp.x,sp.y,0,sp.x,sp.y,sr*3.2);
-    g.addColorStop(0,'rgba(60,0,120,0.6)');g.addColorStop(0.55,'rgba(30,0,60,0.25)');g.addColorStop(1,'transparent');
-    ctx.fillStyle=g;ctx.beginPath();ctx.arc(sp.x,sp.y,sr*3.2,0,PI2);ctx.fill();
+    if(!bh._grad||bh._gx!==sp.x||bh._gy!==sp.y){
+      bh._grad=ctx.createRadialGradient(sp.x,sp.y,0,sp.x,sp.y,sr*3.2);
+      bh._grad.addColorStop(0,'rgba(60,0,120,0.6)');bh._grad.addColorStop(0.55,'rgba(30,0,60,0.25)');bh._grad.addColorStop(1,'transparent');
+      bh._gx=sp.x; bh._gy=sp.y;
+    }
+    ctx.fillStyle=bh._grad;ctx.beginPath();ctx.arc(sp.x,sp.y,sr*3.2,0,PI2);ctx.fill();
     ctx.fillStyle='#110022';ctx.beginPath();ctx.arc(sp.x,sp.y,sr,0,PI2);ctx.fill();
     ctx.fillStyle='#000';ctx.beginPath();ctx.arc(sp.x,sp.y,sr*0.5,0,PI2);ctx.fill();
     for(let i=0;i<3;i++){
@@ -653,14 +817,51 @@ function render(){
 
   drawP();
 
-  // Players
-  (snapshot.ps||[]).forEach(p=>{
-    if(!p.alive)return;
+  // ── Draw players ──────────────────────────────────────────────────────────
+  // Build a unified draw list: pred for self (instant), interpolated for remotes
+  // `now` already in scope as render(now) parameter
+  const drawList=[];
+
+  // Our player — use local prediction position directly
+  if(pred && myId){
+    const meSnap=(snapshot.ps||[]).find(p=>p.id===myId);
+    if(meSnap && meSnap.alive){
+      drawList.push({
+        x:pred.x, y:pred.y,
+        inv:pred.inv, dashing:pred.dashing, bigT:pred.bigT>0,
+        col:myColor, name:'YOU', isMe:true, invisT:false,
+      });
+      // Dash trail from predicted pos
+      if(pred.dashing && frame%2===0){
+        const sp2=toScreen(pred.x,pred.y);
+        emitP(sp2.x,sp2.y,{n:2,col:myColor,s0:0.3,s1:1.5,z0:1,z1:3});
+      }
+    }
+  }
+
+  // Remote players — interpolate between last two server snapshots
+  for(const id in remoteStates){
+    const rs=remoteStates[id];
+    if(!rs.data.alive)continue;
+    const dur=rs.currT-rs.prevT||33; // ms between snapshots
+    const t=Math.min(1,(now-rs.currT)/dur+1); // extrapolate slightly past curr
+    const x=rs.prev.x+(rs.curr.x-rs.prev.x)*t;
+    const y=rs.prev.y+(rs.curr.y-rs.prev.y)*t;
+    drawList.push({
+      x, y,
+      inv:rs.data.inv||0, dashing:rs.data.dashing, bigT:rs.data.bigT,
+      col:rs.data.col, name:rs.data.name, isMe:false, invisT:rs.data.invisT,
+    });
+    if(rs.data.dashing && frame%2===0){
+      const sp2=toScreen(x,y);
+      emitP(sp2.x,sp2.y,{n:2,col:rs.data.col,s0:0.3,s1:1.5,z0:1,z1:3});
+    }
+  }
+
+  for(const p of drawList){
     const sp=toScreen(p.x,p.y);
     const er=scr(p.bigT?PR*2.3:PR);
-    const isMe=p.id===myId;
-    const isInvis=p.invisT&&!isMe;
-
+    const isInvis=p.invisT&&!p.isMe;
     let baseAlpha=isInvis?0.1:1;
     if(p.inv>0&&Math.floor(frame/5)%2===0)baseAlpha=0;
     ctx.globalAlpha=baseAlpha;
@@ -669,28 +870,21 @@ function render(){
     ctx.fillStyle='rgba(0,0,0,0.28)';ctx.beginPath();ctx.arc(sp.x+er*0.12,sp.y+er*0.12,er*0.62,0,PI2);ctx.fill();
     ctx.fillStyle='rgba(255,255,255,0.18)';ctx.beginPath();ctx.arc(sp.x-er*0.28,sp.y-er*0.28,er*0.22,0,PI2);ctx.fill();
     ctx.strokeStyle='rgba(255,255,255,0.18)';ctx.lineWidth=1;ctx.beginPath();ctx.arc(sp.x,sp.y,er+1,0,PI2);ctx.stroke();
-
     ctx.globalAlpha=1;
 
     if(!isInvis){
       ctx.textAlign='center';
-      if(isMe){ctx.fillStyle='rgba(255,255,255,0.9)';ctx.font='bold 10px Orbitron';ctx.fillText('YOU',sp.x,sp.y-er-9);}
+      if(p.isMe){ctx.fillStyle='rgba(255,255,255,0.9)';ctx.font='bold 10px Orbitron';ctx.fillText('YOU',sp.x,sp.y-er-9);}
       else{ctx.fillStyle='rgba(255,255,255,0.3)';ctx.font='9px Inter';ctx.fillText(p.name,sp.x,sp.y-er-7);}
     }
-
     if(p.bigT){
       ctx.strokeStyle=`rgba(168,122,222,${0.3+0.12*Math.sin(frame*0.22)})`;
       ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(sp.x,sp.y,er+5,0,PI2);ctx.stroke();
     }
-
-    // Dash trail (if dashing)
-    if(p.dashing&&frame%2===0){
-      emitP(sp.x,sp.y,{n:2,col:p.col,s0:0.3,s1:1.5,z0:1,z1:3});
-    }
-  });
+  }
 }
 
-render();
+render(0);
 </script>
 </body>
 </html>
